@@ -12,6 +12,7 @@ const (
 	LEFT E_Precedence = iota
 	RIGHT
 	NONE // no associate
+	PRECEDENCE_ONLY
 )
 
 type Symbol struct {

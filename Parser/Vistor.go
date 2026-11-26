@@ -6,6 +6,7 @@ package parser
 
 import (
 	"fmt"
+	"os"
 
 	grammar "github.com/acekingke/yaccgo/Grammar"
 	item "github.com/acekingke/yaccgo/Items"
@@ -35,17 +36,27 @@ type precId struct {
 }
 
 type oneRule struct {
-	LineNo     int
-	LeftPart   *Idendity
-	PrecIdSym  *precId
-	RighPart   []*Idendity
-	ActionCode string
+	LineNo       int
+	ActionLineNo int
+	LeftPart     *Idendity
+	PrecIdSym    *precId
+	RighPart     []*Idendity
+	ActionCode   string
+	ActionRefs   []*Idendity
 }
 
 type RootVistor struct {
 	*RuleVistor
 	CodeCpy string
 	*lalr.LALR1
+	ExpectedConflicts *int
+	ErrorDefinitions  []ErrorMessageDef
+	ResolvedErrors    []ResolvedErrorMessage
+}
+type ResolvedErrorMessage struct {
+	State   int
+	Token   int
+	Message string
 }
 
 type RuleVistor struct {
@@ -143,6 +154,7 @@ func (v *RuleVistor) Process(node *Node) {
 			v.preMap[preid.Id.Name] = &v.preIdList[index]
 		}
 		//2. create left part id
+		midrule := 0
 		for _, ruledef := range n.RuleDefList {
 			//fmt.Println(ruledef)
 			leftpart := ruledef.LeftPart
@@ -169,10 +181,22 @@ func (v *RuleVistor) Process(node *Node) {
 				RighPart:   make([]*Idendity, 0),
 				ActionCode: "",
 			}
-			for _, right := range ruledef.RightPart {
+			for pos, right := range ruledef.RightPart {
 				switch right.ElemType {
 				case RightActionType:
-					r.ActionCode = right.Element
+					if pos == len(ruledef.RightPart)-1 {
+						r.ActionCode = right.Element
+						r.ActionLineNo = right.LineNo
+					} else {
+						midrule++
+						name := fmt.Sprintf("$@%d", midrule)
+						v.idMaxValue++
+						id := &Idendity{Name: name, IDTyp: NONTERMID, Value: v.idMaxValue}
+						v.idsymtabl[name] = id
+						refs := append([]*Idendity(nil), r.RighPart...)
+						v.rules = append(v.rules, &oneRule{LineNo: ruledef.LineNo, ActionLineNo: right.LineNo, LeftPart: id, ActionCode: right.Element, ActionRefs: refs})
+						r.RighPart = append(r.RighPart, id)
+					}
 				case RightSyType:
 					if v.idsymtabl[right.Element] == nil {
 						panic("It's not define symbol ")
@@ -184,6 +208,7 @@ func (v *RuleVistor) Process(node *Node) {
 					r.RighPart = append(r.RighPart, id)
 				}
 			}
+			r.ActionRefs = append([]*Idendity(nil), r.RighPart...)
 			// prec sym
 			if ruledef.PrecSym != "" {
 				precIdsym := v.preMap[ruledef.PrecSym]
@@ -212,6 +237,8 @@ func (v *RootVistor) Process(node *Node) {
 		}
 		DoWalker(&n.Rules, rulev)
 		v.CodeCpy = n.rest
+		v.ExpectedConflicts = n.Declare.(*DeclareNode).Expect
+		v.ErrorDefinitions = n.Declare.(*DeclareNode).ErrorMessages
 		v.RuleVistor = rulev
 	}
 }
@@ -273,8 +300,10 @@ func (w *Walker) BuildLALR1() *lalr.LALR1 {
 					switch prec.AssocType {
 					case LeftAssocType:
 						sy.SetPrecType(symbol.LEFT)
-					case RightActionType:
+					case RightAssocype:
 						sy.SetPrecType(symbol.RIGHT)
+					case PrecedenceOnlyType:
+						sy.SetPrecType(symbol.PRECEDENCE_ONLY)
 					case NonAssocType:
 						fallthrough
 					default:
@@ -347,8 +376,77 @@ func ParseAndBuild(input string) (*Walker, error) {
 		lalr := w.BuildLALR1()
 		root := w.VistorNode.(*RootVistor)
 		root.LALR1 = lalr
+		if err := root.resolveErrorMessages(); err != nil {
+			return nil, err
+		}
+		if root.ExpectedConflicts != nil {
+			actual := lalr.ShiftReduceConflicts()
+			if actual != *root.ExpectedConflicts {
+				return nil, fmt.Errorf("%%expect %d, but found %d shift/reduce conflicts\n%s", *root.ExpectedConflicts, actual, lalr.ConflictReport())
+			}
+			if len(lalr.Conflicts) > actual {
+				fmt.Fprintln(os.Stderr, lalr.ConflictReport())
+			}
+		} else if len(lalr.Conflicts) != 0 {
+			fmt.Fprintln(os.Stderr, lalr.ConflictReport())
+		}
 		return w, nil
 	}
+}
+
+func (v *RootVistor) resolveErrorMessages() error {
+	for _, definition := range v.ErrorDefinitions {
+		stack := []int{0}
+		for position, name := range definition.Tokens {
+			sy := v.G.FindSymbolByName(name)
+			if sy == nil {
+				return fmt.Errorf("unknown symbol %q in %%error", name)
+			}
+			if position == len(definition.Tokens)-1 && sy.IsNonTerminator {
+				return fmt.Errorf("final %%error symbol %q must be a terminal", name)
+			}
+			for steps := 0; ; steps++ {
+				if steps > 10000 {
+					return fmt.Errorf("could not resolve %%error declaration")
+				}
+				state := stack[len(stack)-1]
+				action := v.GTable[state][sy.ID]
+				if action == v.GenErrorCode() {
+					if position != len(definition.Tokens)-1 {
+						return fmt.Errorf("%%error sequence fails before final token %q", name)
+					}
+					for _, previous := range v.ResolvedErrors {
+						if previous.State == state && previous.Token == int(sy.ID) {
+							return fmt.Errorf("duplicate %%error message for state %d and token %q", state, name)
+						}
+					}
+					v.ResolvedErrors = append(v.ResolvedErrors, ResolvedErrorMessage{State: state, Token: int(sy.ID), Message: definition.Message})
+					break
+				}
+				if action == v.GenAcceptCode() {
+					return fmt.Errorf("%%error sequence is accepted")
+				}
+				if action > 0 {
+					if position == len(definition.Tokens)-1 {
+						return fmt.Errorf("%%error final token %q is accepted", name)
+					}
+					stack = append(stack, action)
+					break
+				}
+				rule := v.G.ProductoinRules[-action]
+				if len(rule.RighPart) >= len(stack) {
+					return fmt.Errorf("invalid %%error sequence")
+				}
+				stack = stack[:len(stack)-len(rule.RighPart)]
+				gotoState := v.GTable[stack[len(stack)-1]][rule.LeftPart.ID]
+				if gotoState <= 0 || gotoState == v.GenErrorCode() {
+					return fmt.Errorf("invalid %%error goto")
+				}
+				stack = append(stack, gotoState)
+			}
+		}
+	}
+	return nil
 }
 
 func (v *RootVistor) GetIdsymtabl() map[string]*Idendity {
@@ -369,4 +467,22 @@ func (v *RootVistor) GetCodeCopy() string {
 
 func (v *RootVistor) GetRules(index int) *oneRule {
 	return v.rules[index]
+}
+
+func (v *RootVistor) GetActionTags(index int) []string {
+	refs := v.rules[index].ActionRefs
+	tags := make([]string, len(refs))
+	for i, ref := range refs {
+		tags[i] = ref.Tag
+	}
+	return tags
+}
+
+func (v *RootVistor) GetActionNames(index int) []string {
+	refs := v.rules[index].ActionRefs
+	names := make([]string, len(refs))
+	for i, ref := range refs {
+		names[i] = ref.Name
+	}
+	return names
 }

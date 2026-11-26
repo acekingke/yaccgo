@@ -16,10 +16,11 @@ import (
 )
 
 type LALR1 struct {
-	G      *grammar.Grammar
-	trans  []Transistor
-	GTable [][]int
-	DRSet, // trans index --> DrSet map
+	G         *grammar.Grammar
+	Conflicts []Conflict
+	trans     []Transistor
+	GTable    [][]int
+	DRSet,    // trans index --> DrSet map
 	ReadSet, // trans index --> DrSet map
 	FollowSet,
 	LookAheadSet map[int][]int

@@ -13,6 +13,10 @@ var DebugPackTab bool = false
 var GenDotGraph bool = false
 var GenDotPath string = "./yaccgo.png"
 var ObjectMode bool = false
+var LexerOnly bool = false
+var SourcePath string
+var DisableLineDirectives bool
+var GeneratedPrefix string
 
 func RemoveTempName(in string) string {
 

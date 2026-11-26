@@ -7,8 +7,6 @@ package builder
 import (
 	"fmt"
 	"os"
-	"regexp"
-	"strconv"
 	"strings"
 
 	parser "github.com/acekingke/yaccgo/Parser"
@@ -38,7 +36,7 @@ func NewTsBuilder(w *parser.Walker) *TsBuilder {
 func (b *TsBuilder) buildConstPart() {
 	b.ConstPart = "// const part \n"
 	for _, identifier := range b.vnode.GetIdsymtabl() {
-		if identifier.IDTyp == parser.TERMID &&
+		if identifier.IDTyp == parser.TERMID && identifier.Name != "error" &&
 			!parser.TestPrefix(identifier.Name) {
 			b.ConstPart += fmt.Sprintf("const %s = %d\n", identifier.Name, identifier.Value)
 		}
@@ -119,10 +117,12 @@ function initialize() {
 }
 
 function Parser(input :string) :ValType {
+	initialize()
 	var currentPos :number = 0
 	var val :ValType
 	const model = {ValType :val, pos :currentPos}
 	var lookAhead = fetchLookAhead(input, model)
+	var recoveryShifts = 0
 	while (true) {
 		if (StackPointer == 0) {
 			break
@@ -133,8 +133,16 @@ function Parser(input :string) :ValType {
 		let state = StateSymStack[StackPointer - 1]
 		let action = state.Action(lookAhead)
 		if (action == ERROR_ACTION) {
-			console.error("Grammer error")
-			break
+			if (recoveryShifts == 0) {
+				while (StackPointer > 0 && (StateSymStack[StackPointer-1].Action(%d) == ERROR_ACTION || StateSymStack[StackPointer-1].Action(%d) <= 0)) PopStateSym(1)
+				if (StackPointer == 0) throw new Error("Grammar error near pos " + model.pos)
+				PushStateSym(new StateSym(StateSymStack[StackPointer-1].Action(%d), %d))
+				recoveryShifts = 3
+			} else {
+				if (lookAhead == 1) throw new Error("Grammar error near pos " + model.pos)
+				lookAhead = fetchLookAhead(input, model)
+			}
+			continue
 		}else if (action == ACCEPT_ACTION) {
 			return state.ValType
 		}else {
@@ -144,6 +152,7 @@ function Parser(input :string) :ValType {
 				sym.ValType = model.ValType
 				PushStateSym(sym)
 				lookAhead = fetchLookAhead(input, model)
+				if (recoveryShifts > 0) recoveryShifts--
 			}else {
 				// reduce
 				let SymTy = ReduceFunc(-action)
@@ -164,11 +173,17 @@ function fetchLookAhead(input :string,
  
 }
 `
+	b.StateFunc = fmt.Sprintf(b.StateFunc,
+		b.vnode.G.FindSymbolByName("error").ID,
+		b.vnode.G.FindSymbolByName("error").ID,
+		b.vnode.G.FindSymbolByName("error").ID,
+		b.vnode.G.FindSymbolByName("error").ID)
 }
 
 func (b *TsBuilder) buildTranslate() {
 	str := `
 function translate(c :number) :number {
+	if (c == 0) return 1; // yacc EOF
 	var conv :number = 0
 	switch (c) {
 %s
@@ -186,7 +201,7 @@ function translate(c :number) :number {
 }
 
 // make ReduceFunc
-func (b *TsBuilder) buildReduceFunc() {
+func (b *TsBuilder) buildReduceFunc() error {
 	str := `
 function ReduceFunc(reduceIndex :number) :StateSym {
 	let dollarDolar = new StateSym(-1,-1)
@@ -203,17 +218,27 @@ function ReduceFunc(reduceIndex :number) :StateSym {
 		productionRule := b.vnode.G.ProductoinRules[i]
 		caseCode += fmt.Sprintf("case %d: {\n", i)
 		rightPartlen := len(productionRule.RighPart)
+		refLen := len(b.vnode.GetActionTags(i - 1))
 		caseCode += fmt.Sprintf("\tdollarDolar.YySymIndex = %d\n", productionRule.LeftPart.ID)
-		caseCode += fmt.Sprintf("\tlet Dollar = StateSymStack.slice(topIndex-%d , StackPointer);\n", rightPartlen)
+		caseCode += fmt.Sprintf("\tlet Dollar = StateSymStack.slice(topIndex+1-%d , StackPointer);\n", refLen)
 		//fetch the action code here
-		caseCode += actionCodeReplaceTs(b.vnode, i, productionRule)
+		code, err := actionCodeReplaceTs(b.vnode, i, productionRule)
+		if err != nil {
+			return err
+		}
+		if b.vnode.GetRules(i-1).ActionCode == "" && rightPartlen > 0 {
+			caseCode += "\tdollarDolar.ValType = Dollar[0].ValType;\n"
+		} else {
+			caseCode += code
+		}
 		caseCode += fmt.Sprintf("\tPopStateSym(%d);\n\tbreak;\n}\n", rightPartlen)
 	}
 	b.ReduceFunc = fmt.Sprintf(str, caseCode) + "\ninitialize();\n"
+	return nil
 }
 
 func actionCodeReplaceTs(vnode *parser.RootVistor,
-	index int, pr *rules.ProductoinRule) string {
+	index int, pr *rules.ProductoinRule) (string, error) {
 	oneRule := vnode.GetRules(index - 1)
 	//  generate the comments.
 	strComment := "\n/*\n%s*/\n"
@@ -222,22 +247,36 @@ func actionCodeReplaceTs(vnode *parser.RootVistor,
 	for _, rightPart := range oneRule.RighPart {
 		rightPartString += parser.RemoveTempName(rightPart.Name) + " "
 	}
-	strComment = fmt.Sprintf(strComment,
-		fmt.Sprintf("%s -> %s\n %s\n",
-			leftPartString, rightPartString, oneRule.ActionCode))
+	strComment = fmt.Sprintf(strComment, fmt.Sprintf("%s -> %s\n", leftPartString, rightPartString))
 
-	str := oneRule.ActionCode
-	str = strings.ReplaceAll(str, "$$",
-		fmt.Sprintf("dollarDolar.ValType.%s", pr.LeftPart.Tag))
-
-	// find the $ and digits
-	reg := regexp.MustCompile(`\$[0-9]+`)
-	str = reg.ReplaceAllStringFunc(str, func(s string) string {
-		index := s[1:]
-		i, _ := strconv.Atoi(index)
-		return fmt.Sprintf("Dollar[%s].ValType.%s", index, pr.RighPart[i-1].Tag)
-	})
-	return strComment + str + "\n"
+	tags := vnode.GetActionTags(index - 1)
+	values := make([]string, len(tags))
+	for i, tag := range tags {
+		if tag == "" {
+			values[i] = fmt.Sprintf("Dollar[%d].ValType", i)
+		} else {
+			values[i] = fmt.Sprintf("Dollar[%d].ValType.%s", i, tag)
+		}
+	}
+	self := "dollarDolar.ValType"
+	if pr.LeftPart.Tag != "" {
+		self = fmt.Sprintf("dollarDolar.ValType.%s", pr.LeftPart.Tag)
+	}
+	prior := func(n int, tag string) (string, error) {
+		if tag == "" && strings.TrimSpace(vnode.GetUion()) != "" {
+			return "", fmt.Errorf("must specify type of $%d", n)
+		}
+		value := fmt.Sprintf("StateSymStack[topIndex-%d%+d].ValType", len(tags), n)
+		if tag != "" {
+			value += "." + tag
+		}
+		return value, nil
+	}
+	str, err := rewriteAction(oneRule.ActionCode, self, values, vnode.GetActionNames(index-1), "dollarDolar.ValType.", "Dollar[%d].ValType.%s", prior)
+	if err != nil {
+		return "", fmt.Errorf("rule %d: %w", index, err)
+	}
+	return strComment + str + "\n", nil
 }
 
 func TsGenFromString(input string, file string) error {
@@ -250,7 +289,9 @@ func TsGenFromString(input string, file string) error {
 	b.buildUionAndCode()
 	b.buildAnalyTable()
 	b.buildStateFunc()
-	b.buildReduceFunc()
+	if err := b.buildReduceFunc(); err != nil {
+		return err
+	}
 	b.buildTranslate()
 	// Create file and write to it
 	f, err := os.Create(file)

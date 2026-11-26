@@ -6,6 +6,8 @@ package lalr
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 
 	symbol "github.com/acekingke/yaccgo/Symbol"
 	utils "github.com/acekingke/yaccgo/Utils"
@@ -29,6 +31,44 @@ type Action struct {
 	Prec        int
 }
 
+type Conflict struct {
+	State  int
+	Token  string
+	Kind   string
+	First  int
+	Second int
+	Chosen int
+}
+
+func (lalr *LALR1) ShiftReduceConflicts() int {
+	n := 0
+	for _, c := range lalr.Conflicts {
+		if c.Kind == "shift/reduce" {
+			n++
+		}
+	}
+	return n
+}
+
+func (lalr *LALR1) ConflictReport() string {
+	if len(lalr.Conflicts) == 0 {
+		return "no unresolved conflicts"
+	}
+	conflicts := append([]Conflict(nil), lalr.Conflicts...)
+	sort.Slice(conflicts, func(i, j int) bool {
+		if conflicts[i].State != conflicts[j].State {
+			return conflicts[i].State < conflicts[j].State
+		}
+		return conflicts[i].Token < conflicts[j].Token
+	})
+	var report strings.Builder
+	fmt.Fprintf(&report, "%d shift/reduce, %d reduce/reduce unresolved conflicts\n", lalr.ShiftReduceConflicts(), len(lalr.Conflicts)-lalr.ShiftReduceConflicts())
+	for _, c := range conflicts {
+		fmt.Fprintf(&report, "state %d, token %s: %s (%d vs %d), chose %d\n", c.State, c.Token, c.Kind, c.First, c.Second, c.Chosen)
+	}
+	return strings.TrimSuffix(report.String(), "\n")
+}
+
 func (lalr *LALR1) ShowAndCheckConflict(state int, tranlist []Transistor) {
 	fmt.Printf("=====%d==\n", state)
 	for _, tr := range tranlist {
@@ -48,6 +88,9 @@ func (lalr *LALR1) ShowAndCheckConflict(state int, tranlist []Transistor) {
 
 // Resolve the conflict by Prec
 func (lalr *LALR1) ResolveConflict(act01, act02 *Action) (*Action, error) {
+	if act01.ActionType == REDUCE && act02.ActionType == REDUCE {
+		return nil, fmt.Errorf("reduce/reduce conflict")
+	}
 	act_first := act01
 	act_second := act02
 	// Reduce first, Shift Second
@@ -61,6 +104,9 @@ func (lalr *LALR1) ResolveConflict(act01, act02 *Action) (*Action, error) {
 	if act_first.Prec > act_second.Prec {
 		return act_first, nil
 	} else if act_first.Prec == act_second.Prec {
+		if act_first.PrecType == symbol.PRECEDENCE_ONLY || act_second.PrecType == symbol.PRECEDENCE_ONLY {
+			return nil, fmt.Errorf("associativity is undefined")
+		}
 		if act_first.PrecType == symbol.NONE || act_second.PrecType == symbol.NONE {
 			actionError := &Action{
 				Sym:         act_first.Sym,
@@ -152,9 +198,12 @@ func (lalr *LALR1) CheckAndResolveConflict(state int, tranlist []Transistor) (ma
 				}
 				if act, err = lalr.ResolveConflict(res[0], res[1]); err != nil {
 
-					fmt.Printf("warning: has the conflic %d, sym %d, conflict Type %s, %s  use default resolve",
-						state, syIndex, getActionTypeName(res[0].ActionType), getActionTypeName(res[1].ActionType))
 					act = lalr.UseDefaultResolveConflict(res[0], res[1])
+					kind := "reduce/reduce"
+					if res[0].ActionType == SHIFT || res[1].ActionType == SHIFT {
+						kind = "shift/reduce"
+					}
+					lalr.Conflicts = append(lalr.Conflicts, Conflict{State: state, Token: lalr.G.Symbols[syIndex].Name, Kind: kind, First: res[0].ActionIndex, Second: res[1].ActionIndex, Chosen: act.ActionIndex})
 				}
 				res[1] = act
 				res = res[1:]
@@ -167,6 +216,7 @@ func (lalr *LALR1) CheckAndResolveConflict(state int, tranlist []Transistor) (ma
 
 // generate Table
 func (lalr *LALR1) GenTable() ([][]int, error) {
+	lalr.Conflicts = nil
 	//group transist
 	trans_set := make(map[int][]Transistor)
 	for q := range lalr.G.LR0.LR0Closure {
@@ -211,7 +261,6 @@ func (lalr *LALR1) GenTable() ([][]int, error) {
 func (lalr *LALR1) SplitActionAndGotoTable(tab [][]int) ([][]int, [][]int) {
 	nTerminals := len(lalr.G.VtSet)
 	nNonTerminals := len(lalr.G.VnSet) - 1 // skip the start symbol
-	fmt.Println("nTerminals", nTerminals, "nNonTerminals", nNonTerminals)
 	actionTable := [][]int{}
 	for i := 0; i < len(tab); i++ {
 		// Copy start symbol and all terminal symbol

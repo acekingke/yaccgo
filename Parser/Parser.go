@@ -18,7 +18,8 @@ type parser struct {
 	err       error
 
 	// map Def
-	TokenDefMap map[string]bool
+	TokenDefMap  map[string]bool
+	TokenAliases map[string]string
 }
 
 type Node interface {
@@ -69,6 +70,7 @@ const (
 	LeftAssocType = iota + 1
 	RightAssocype
 	NonAssocType
+	PrecedenceOnlyType
 )
 
 // prec
@@ -86,12 +88,18 @@ type TypeDef struct {
 }
 type DeclareNode struct {
 	Base
-	CodeList     string
-	TokenDefList []TokenDef
-	PrecDefList  [][]PrecDef
-	TypeDefList  []TypeDef
-	Union        string
-	StartSym     string
+	CodeList      string
+	TokenDefList  []TokenDef
+	PrecDefList   [][]PrecDef
+	TypeDefList   []TypeDef
+	Union         string
+	StartSym      string
+	Expect        *int
+	ErrorMessages []ErrorMessageDef
+}
+type ErrorMessageDef struct {
+	Tokens  []string
+	Message string
 }
 type RightSymActType int
 
@@ -103,6 +111,7 @@ const (
 type RightSymOrAction struct {
 	ElemType RightSymActType
 	Element  string
+	LineNo   int
 }
 
 // Rules
@@ -134,11 +143,32 @@ func Parse(input string) (*RootNode, error) {
 		pos: 0,
 	}
 	p.TokenDefMap = make(map[string]bool)
+	p.TokenAliases = make(map[string]string)
 	var nodeDeclare Node
 	if nodeDeclare = p.parseDeclare(); nodeDeclare == nil {
 		return nil, fmt.Errorf("do not has declare %s", p.err)
 	}
 	decl, _ := nodeDeclare.(*DeclareNode)
+	if p.err != nil {
+		return nil, p.err
+	}
+	values := make(map[int]string)
+	for _, definition := range decl.TokenDefList {
+		for _, id := range definition.IdentifyList {
+			if id.Value == 0 {
+				continue
+			}
+			if previous, exists := values[id.Value]; exists && previous != id.Name {
+				return nil, fmt.Errorf("tokens %q and %q share numeric value %d", previous, id.Name, id.Value)
+			}
+			values[id.Value] = id.Name
+		}
+	}
+	// The reserved error token is shifted by the generated parser during recovery.
+	if !p.TokenDefMap["error"] {
+		decl.TokenDefList = append(decl.TokenDefList, TokenDef{IdentifyList: []Idendity{{Name: "error", IDTyp: TERMID}}})
+		p.TokenDefMap["error"] = true
+	}
 	if !p.current.Is(Section) {
 		return nil, fmt.Errorf(
 			fmt.Sprintf("parser error! %s", p.current.Value),
@@ -152,6 +182,25 @@ func Parse(input string) (*RootNode, error) {
 		} else {
 			RuDlist = append(RuDlist, ruleslice...)
 		}
+	}
+	if p.err != nil {
+		return nil, p.err
+	}
+	if len(RuDlist) == 0 {
+		return nil, fmt.Errorf("grammar has no rules")
+	}
+	if decl.StartSym == "" && len(RuDlist) != 0 {
+		decl.StartSym = RuDlist[0].LeftPart
+	}
+	startDefined := false
+	for _, rule := range RuDlist {
+		if rule.LeftPart == decl.StartSym {
+			startDefined = true
+			break
+		}
+	}
+	if !startDefined {
+		return nil, fmt.Errorf("start symbol %q has no rule", decl.StartSym)
 	}
 
 	if !p.current.Is(Section) && !p.current.Is(EOF) {
@@ -243,13 +292,22 @@ func (p *parser) parseTokendef() *TokenDef {
 			p.next()
 			if p.current.Is(Number) {
 				if intVar, err := strconv.Atoi(p.current.Value); err != nil {
-					fmt.Println(err)
+					p.error("invalid token number: %v", err)
 				} else {
+					if intVar == 0 {
+						p.error("token number 0 is reserved for EOF")
+					}
 					value = intVar
 				}
 
 			} else if p.current.Is(Charater) || p.current.Is(StringKind) { // get alias
 				id.Alias = p.current.Value
+				if p.current.Is(StringKind) {
+					if previous, exists := p.TokenAliases[id.Alias]; exists && previous != id.Name {
+						p.error("token alias %q is declared more than once", id.Alias)
+					}
+					p.TokenAliases[id.Alias] = id.Name
+				}
 			} else {
 				p.backup()
 			}
@@ -261,7 +319,7 @@ func (p *parser) parseTokendef() *TokenDef {
 				Tag: Tag,
 				// noname need do for sepical.
 				Name:  genTempName(p.current.Value),
-				Value: int(p.current.Value[0]),
+				Value: int(firstRune(p.current.Value)),
 				IDTyp: TERMID,
 				Alias: p.current.Value,
 			}
@@ -292,6 +350,8 @@ func (p *parser) parsePrecList(Tklist *[]TokenDef) []PrecDef {
 		assocTy = LeftAssocType
 	} else if p.current.Is(RightAssoc) {
 		assocTy = RightAssocype
+	} else if p.current.Is(Precedence) {
+		assocTy = PrecedenceOnlyType
 	} else {
 		assocTy = NonAssocType
 	}
@@ -309,13 +369,19 @@ func (p *parser) parsePrecList(Tklist *[]TokenDef) []PrecDef {
 	p.backup()
 	for {
 		p.next()
-		if p.current.Is(Identifier) || p.current.Is(Charater) {
+		if p.current.Is(Identifier) || p.current.Is(Charater) || p.current.Is(StringKind) {
 			// make loop get id or alias
 			IdName = p.current.Value
 			idvalue := 0
 			if p.current.Is(Charater) {
 				IdName = genTempName(IdName)
-				idvalue = int(p.current.Value[0])
+				idvalue = int(firstRune(p.current.Value))
+			} else if p.current.Is(StringKind) {
+				IdName = p.TokenAliases[IdName]
+				if IdName == "" {
+					p.error("unknown token alias %q", p.current.Value)
+					break
+				}
 			}
 			if !p.TokenDefMap[IdName] {
 				id := Idendity{
@@ -394,6 +460,41 @@ func (p *parser) parseStartSymbol() string {
 	return ""
 }
 
+func (p *parser) parseErrorMessage() (ErrorMessageDef, error) {
+	var definition ErrorMessageDef
+	p.next()
+	for !p.current.Is(RuleDefine) {
+		if p.current.Is(EOF) || p.current.Is(Section) {
+			return definition, fmt.Errorf("unterminated %%error declaration")
+		}
+		name := p.current.Value
+		switch p.current.Kind {
+		case Identifier:
+		case Charater:
+			name = genTempName(name)
+		case StringKind:
+			name = p.TokenAliases[name]
+			if name == "" {
+				return definition, fmt.Errorf("unknown token alias in %%error")
+			}
+		default:
+			return definition, fmt.Errorf("invalid symbol in %%error declaration")
+		}
+		definition.Tokens = append(definition.Tokens, name)
+		p.next()
+	}
+	if len(definition.Tokens) == 0 {
+		return definition, fmt.Errorf("%%error requires at least one token")
+	}
+	p.next()
+	if !p.current.Is(StringKind) {
+		return definition, fmt.Errorf("%%error requires a quoted message")
+	}
+	definition.Message = p.current.Value
+	p.next()
+	return definition, nil
+}
+
 func (p *parser) parseDeclare() Node {
 	var node Node
 	var Unionstr string
@@ -401,7 +502,9 @@ func (p *parser) parseDeclare() Node {
 	var TokDefList []TokenDef
 	var PreDefList [][]PrecDef
 	var TypeDefList []TypeDef
-	var StartSym string = "start"
+	var StartSym string
+	var expectedConflicts *int
+	var errorMessages []ErrorMessageDef
 	p.next()
 	for !(p.current.Is(EOF) || p.current.Is(Section)) {
 		if p.current.Is(tokenError) {
@@ -439,16 +542,40 @@ func (p *parser) parseDeclare() Node {
 		if p.current.Is(StartDirective) {
 			StartSym = p.parseStartSymbol()
 		}
+		if p.current.Is(ExpectDirective) {
+			p.next()
+			if !p.current.Is(Number) {
+				p.error("%%expect requires a nonnegative integer")
+				return nil
+			}
+			n, err := strconv.Atoi(p.current.Value)
+			if err != nil || n < 0 {
+				p.error("%%expect requires a nonnegative integer")
+				return nil
+			}
+			expectedConflicts = &n
+		}
+		if p.current.Is(ErrorDirective) {
+			definition, err := p.parseErrorMessage()
+			if err != nil {
+				p.err = err
+				return nil
+			}
+			errorMessages = append(errorMessages, definition)
+			continue
+		}
 		p.next()
 	}
 
 	node = &DeclareNode{
-		CodeList:     Codestr,
-		Union:        Unionstr,
-		TokenDefList: TokDefList,
-		TypeDefList:  TypeDefList,
-		PrecDefList:  PreDefList,
-		StartSym:     StartSym,
+		CodeList:      Codestr,
+		Union:         Unionstr,
+		TokenDefList:  TokDefList,
+		TypeDefList:   TypeDefList,
+		PrecDefList:   PreDefList,
+		StartSym:      StartSym,
+		Expect:        expectedConflicts,
+		ErrorMessages: errorMessages,
 	}
 	node.SetLocation(p.current.Location)
 	return node
@@ -503,7 +630,7 @@ func (p *parser) parseRule(toklst *[]TokenDef) []RuleDef {
 					Tag: "",
 					// noname need do for sepical.
 					Name:  genTempName(p.current.Value),
-					Value: int(p.current.Value[0]),
+					Value: int(firstRune(p.current.Value)),
 					IDTyp: TERMID,
 					Alias: "",
 				}
@@ -515,10 +642,18 @@ func (p *parser) parseRule(toklst *[]TokenDef) []RuleDef {
 				ElemType: RightSyType,
 				Element:  p.current.Value,
 			})
+		case StringKind:
+			name := p.TokenAliases[p.current.Value]
+			if name == "" {
+				p.error("unknown token alias %q", p.current.Value)
+				return nil
+			}
+			rightpart = append(rightpart, RightSymOrAction{ElemType: RightSyType, Element: name})
 		case ActionQuote:
 			rightpart = append(rightpart, RightSymOrAction{
 				ElemType: RightActionType,
 				Element:  p.current.Value,
+				LineNo:   p.current.Line,
 			})
 		case RuleOR:
 			res = append(res, rule)
@@ -530,6 +665,12 @@ func (p *parser) parseRule(toklst *[]TokenDef) []RuleDef {
 				rule.PrecSym = p.current.Value
 			} else if p.current.Is(Charater) {
 				rule.PrecSym = genTempName(p.current.Value)
+			} else if p.current.Is(StringKind) {
+				rule.PrecSym = p.TokenAliases[p.current.Value]
+				if rule.PrecSym == "" {
+					p.error("unknown token alias %q", p.current.Value)
+					return nil
+				}
 			} else {
 				p.error("need symbol or token")
 				return nil

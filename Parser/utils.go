@@ -6,7 +6,13 @@ package parser
 
 import (
 	"strings"
+	"unicode/utf8"
 )
+
+func firstRune(s string) rune {
+	r, _ := utf8.DecodeRuneInString(s)
+	return r
+}
 
 func genTempName(in string) string {
 	return "$operator" + in

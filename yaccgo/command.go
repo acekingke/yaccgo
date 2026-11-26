@@ -15,8 +15,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var unpack, httpDebug, useObject bool
+var unpack, httpDebug, useObject, lexerOnly, disableLines bool
 var dotgraph string
+var reportPath string
+var generatedPrefix string
 var rootCmd = &cobra.Command{
 	Use:   "yaccgo",
 	Short: "yaccgo is a yacc generator",
@@ -37,11 +39,15 @@ filetype can be go/js/rust:
 
 		Run: func(cmd *cobra.Command, args []string) {
 			if len(args) < 3 {
-				cmd.Help()
+				_ = cmd.Help()
+				return
 			}
 			utils.PackFlags = !unpack
 			utils.HttpDebug = httpDebug
 			utils.ObjectMode = useObject
+			utils.LexerOnly = lexerOnly
+			utils.DisableLineDirectives = disableLines
+			utils.GeneratedPrefix = generatedPrefix
 			if len(dotgraph) != 0 {
 				utils.GenDotGraph = true
 				utils.GenDotPath = dotgraph
@@ -52,15 +58,20 @@ filetype can be go/js/rust:
 	c.Flags().BoolVarP(&unpack, "unpack", "u", false, "useage package")
 	c.Flags().BoolVarP(&httpDebug, "httpdebug", "d", false, "debug use http server")
 	c.Flags().BoolVarP(&useObject, "object", "o", false, "generate oop code")
+	c.Flags().BoolVar(&lexerOnly, "lexer", false, "use an external Lex/Error lexer instead of GetToken")
+	c.Flags().BoolVarP(&disableLines, "no-lines", "l", false, "disable source line directives")
+	c.Flags().StringVarP(&generatedPrefix, "prefix", "p", "", "prefix generated Go identifiers")
 	c.Flags().StringVarP(&dotgraph, "dotg", "g", "", "generate the dot graph")
+	c.Flags().StringVarP(&reportPath, "report", "v", "", "write parser states and actions")
 	rootCmd.AddCommand(c)
 	debugCmd := &cobra.Command{
 		Use:   "debug input.y",
 		Short: "open debug mode",
-		Long: `	`,
+		Long:  `	`,
 		Run: func(cmd *cobra.Command, args []string) {
 			if len(args) != 1 {
-				cmd.Help()
+				_ = cmd.Help()
+				return
 			}
 			RunDebugCmd(args)
 		},
@@ -80,9 +91,24 @@ func cmdGenerate(args []string) {
 	case "rust":
 		fmt.Println("not support rust yet")
 	}
+	if reportPath != "" && (args[0] == "go" || args[0] == "typescript") {
+		input, err := os.ReadFile(args[1])
+		if err != nil {
+			panic(err)
+		}
+		walker, err := parser.ParseAndBuild(string(input))
+		if err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(reportPath, []byte(walker.VistorNode.(*parser.RootVistor).StateReport()), 0644); err != nil {
+			panic(err)
+		}
+	}
 }
 
 func genCommonFunc(in string, out string, gen genfun) {
+	utils.SourcePath = in
+	defer func() { utils.SourcePath = "" }()
 	// read all input file to string
 	if f, err := os.Open(in); err != nil {
 		panic(err)

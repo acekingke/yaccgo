@@ -38,6 +38,12 @@ yaccgo generate typescript examples/exprts.y examples/e.ts
 ```
 It will create a typescript file in `examples/e.ts`, input file is `examples/exprts.y`
 
+For Go grammars with an external lexer, use `yaccgo generate go --lexer input.y output.go`. The generated parser exposes `ParserWithLexer(lexer) *ValType`. The lexer implements `Lex(*ValType) int` and `Error(string)`; `Lex` returns `0` at EOF. Add `-o` to use `NewParser().Parse(lexer)`, which returns `0` on success and `1` on failure. The object parser also exposes `Lookahead()`; it returns `-1` outside a parse. Add `-p calc` to prefix generated Go identifiers (for example, `calcValType` and `calcNewParser`).
+In `--lexer` mode, the generator also exposes goyacc style names: `SymType` aliases `ValType`, `Lexer` aliases the lexer interface, and `Parse(lexer)` returns `0` on success or `1` on failure. With `-p calc`, these become `calcSymType`, `calcLexer`, and `calcParse`.
+Set the generated `YaccGoErrorVerbose` variable to `true` to include up to four expected tokens in syntax error messages. With `-p calc`, the variable is named `calcYaccGoErrorVerbose`.
+
+Use `-v states.txt` (or `--report states.txt`) with `generate` to write a state report containing LR items, parser actions, and conflicts.
+
 ### Debug
 command format as follow:
 ```
@@ -150,15 +156,24 @@ or use `%type` to specify a value type to nonterminal symbol.
 
 * terminal symbol define
 
+`%term` is an alias for `%token`. `%struct` is an alias for `%union`, and `%binary` is an alias for `%nonassoc`.
+
 define symbol is terminal symbol, the forms are:
 
 ```
 
 %token name
 %token name interger-value
+%token name "alias"
 ```
 
 if `%token` is not following with interger-value, the system specify identification number automatically, or following with interger-value, specify identification number by user.
+The lexer may return `0` at end of input (`-1` remains supported for older YaccGo grammars). A quoted token alias can be used in a grammar rule, such as `expr: "number";` after `%token NUM "number"`.
+
+Go semantic actions accept `$name` and `$name@N` to refer to the first or Nth occurrence of a named symbol on the right-hand side. They also accept `$<tag>name` and `$<tag>name@N`.
+Go and TypeScript actions also accept `$0` and negative references for values already on the parser stack before the current rule. With `%union`, these references require an explicit type, for example `$<val>0` or `$<val>-1`.
+
+Go grammars may specify a custom error message for a symbol sequence with `%error`, for example `%error item BAD : "invalid token after item"`. Earlier symbols may be terminals or nonterminals; the final symbol must be a terminal that causes an error. In `--lexer` mode the generated parser passes the message to the lexer's `Error` method.
 
 * precedence define
 
@@ -185,7 +200,15 @@ if `%token` is not following with interger-value, the system specify identificat
   %left '*' '/'
   ```
   
-  in define above,  '+', '-' is left associative, and lower precedence than '*' and '/' .  if the operators is not associative , use  `%nonassoc` or `%precedence` 
+  In the example above, `+` and `-` are left associative and have lower precedence than `*` and `/`. Use `%nonassoc` to reject repeated operators at the same precedence. `%precedence` assigns precedence without associativity; an equal-precedence shift/reduce conflict remains unresolved and is reported.
+
+* expected conflicts
+
+  Use `%expect N` in the declarations to require exactly `N` unresolved shift/reduce conflicts. The generator returns an error if the count differs. Without `%expect`, it prints a report containing each unresolved conflict's state, lookahead token, competing actions, and selected action. Reduce/reduce conflicts are always reported and use the earlier rule.
+
+  ```
+  %expect 1
+  ```
 
 ### Rules
 

@@ -9,6 +9,7 @@ In Go and golang's 'template' package.
 */
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -24,15 +25,17 @@ const (
 	ActionQuote Kind = "ActionQuote"
 	EOF         Kind = "EOF"
 
-	TypeDirective  Kind = "TypeDirective"
-	TokenDirective Kind = "TokenDirective"
-	UnionDirective Kind = "UnionDirective"
-	LeftAssoc      Kind = "LeftAssoc"
-	RightAssoc     Kind = "RightAssoc"
-	NoneAssoc      Kind = "NoneAssoc"
-	PrecDirective  Kind = "PrecDirective"
-	Precedence     Kind = "Precedence"
-	StartDirective Kind = "StartDirective"
+	TypeDirective   Kind = "TypeDirective"
+	TokenDirective  Kind = "TokenDirective"
+	UnionDirective  Kind = "UnionDirective"
+	LeftAssoc       Kind = "LeftAssoc"
+	RightAssoc      Kind = "RightAssoc"
+	NoneAssoc       Kind = "NoneAssoc"
+	PrecDirective   Kind = "PrecDirective"
+	Precedence      Kind = "Precedence"
+	StartDirective  Kind = "StartDirective"
+	ExpectDirective Kind = "ExpectDirective"
+	ErrorDirective  Kind = "ErrorDirective"
 
 	ActionSelf   Kind = "ActionSelf"
 	ActionN      Kind = "ActionN"
@@ -145,6 +148,7 @@ func CommentState(l *lexer) stateFn {
 			}
 			if r == eof {
 				l.error("comment do not has */")
+				return nil
 			}
 			l.ignore()
 		}
@@ -155,21 +159,59 @@ func CommentState(l *lexer) stateFn {
 // { xxx }
 func ActionQuoteState(l *lexer) stateFn {
 	depth := 1
-
 	for {
 		r := l.next()
+		if r == eof {
+			l.error("`{` and`}` not match")
+			return nil
+		}
+		if r == '\'' || r == '"' || r == '`' {
+			quote := r
+			for {
+				r = l.next()
+				if r == eof {
+					l.error("unterminated string in action")
+					return nil
+				}
+				if r == '\\' && quote != '`' {
+					l.next()
+					continue
+				}
+				if r == quote {
+					break
+				}
+			}
+			continue
+		}
+		if r == '/' && l.peek() == '/' {
+			l.next()
+			for r = l.next(); r != '\n' && r != eof; r = l.next() {
+			}
+			continue
+		}
+		if r == '/' && l.peek() == '*' {
+			l.next()
+			for {
+				r = l.next()
+				if r == eof {
+					l.error("unterminated comment in action")
+					return nil
+				}
+				if r == '*' && l.peek() == '/' {
+					l.next()
+					break
+				}
+			}
+			continue
+		}
 		if r == '{' {
 			depth++
 		}
 		if r == '}' {
 			depth--
-		}
-		if depth == 0 {
-			break
-		}
-		if r == eof {
-			l.error("`{` and`}` not match")
-			return nil
+			if depth == 0 {
+				break
+			}
 		}
 	}
 	l.emit(ActionQuote)
@@ -178,27 +220,29 @@ func ActionQuoteState(l *lexer) stateFn {
 
 // 'a' '\” and other ,'ab' is error
 func charaterState(l *lexer) stateFn {
-	value := ""
-	if r := l.next(); r != '\\' {
-		value += string(r)
-		r = l.next()
-		if r != '\'' {
-			l.error("just can quote single char")
+	for {
+		r := l.next()
+		if r == eof || r == '\n' {
+			l.error("unterminated character literal")
 			return nil
 		}
-		l.emitValue(Charater, value)
-	} else {
-		//transalte symbol
-		r = l.next()
-		switch r {
-		case '\'':
-			value += "'"
-			l.emitValue(Charater, value)
-		default:
-			l.error("not correct translate")
-			return nil
+		if r == '\\' {
+			if l.next() == eof {
+				l.error("unterminated character escape")
+				return nil
+			}
+			continue
+		}
+		if r == '\'' {
+			break
 		}
 	}
+	value, err := strconv.Unquote(l.word())
+	if err != nil || len([]rune(value)) != 1 {
+		l.error("character literal must contain one character")
+		return nil
+	}
+	l.emitValue(Charater, value)
 	return rootState
 }
 
@@ -270,32 +314,60 @@ func DirectiveState(l *lexer) stateFn {
 func DirectiveOtherState(l *lexer) stateFn {
 	if l.acceptOnlyAlphaWord("type") {
 		l.emit(TypeDirective)
+		return rootState
 	}
 	if l.acceptOnlyAlphaWord("token") {
 		l.emit(TokenDirective)
+		return rootState
+	}
+	if l.acceptOnlyAlphaWord("term") {
+		l.emit(TokenDirective)
+		return rootState
 	}
 	if l.acceptOnlyAlphaWord("union") {
 		return DirectiveUnionState
 	}
+	if l.acceptOnlyAlphaWord("struct") {
+		return DirectiveUnionState
+	}
 	if l.acceptOnlyAlphaWord("left") {
 		l.emit(LeftAssoc)
+		return rootState
 	}
 	if l.acceptOnlyAlphaWord("right") {
 		l.emit(RightAssoc)
+		return rootState
 	}
 	if l.acceptOnlyAlphaWord("nonassoc") {
 		l.emit(NoneAssoc)
+		return rootState
+	}
+	if l.acceptOnlyAlphaWord("binary") {
+		l.emit(NoneAssoc)
+		return rootState
 	}
 	if l.acceptOnlyAlphaWord("prec") {
 		l.emit(PrecDirective)
+		return rootState
 	}
 	if l.acceptOnlyAlphaWord("precedence") {
 		l.emit(Precedence)
+		return rootState
 	}
 	if l.acceptOnlyAlphaWord("start") {
 		l.emit(StartDirective)
+		return rootState
 	}
-	return rootState
+	if l.acceptOnlyAlphaWord("expect") {
+		l.emit(ExpectDirective)
+		return rootState
+	}
+	if l.acceptOnlyAlphaWord("error") {
+		l.emit(ErrorDirective)
+		return rootState
+	}
+	l.error("unknown directive")
+	return nil
 }
 
 func CodeQuoteBegin(l *lexer) stateFn {
